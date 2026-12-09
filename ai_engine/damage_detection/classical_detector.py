@@ -1,0 +1,483 @@
+"""Classical OpenCV multi-branch damage detection pipeline (non-DL heuristics).
+
+Uses explicit thresholding, edge detection (Canny/Sobel/Laplacian), and
+mathematical morphology (top-hat, black-hat, opening, closing, connected
+components) to propose candidate masks for:
+  1. Scratches            (morphological top-hat / black-hat + linear morphology)
+  2. Tears                (irregular high-gradient fissures + closing/solidity)
+  3. Holes                (clipped/flat interior punctures with sharp perimeter)
+  4. Missing sections     (transparent alpha / large clipped or border-cut regions)
+  5. Corruption artifacts (median-residual impulse noise & scanline/block glitches)
+
+NOTE: This module uses classical deterministic computer-vision heuristics —
+NOT a trained neural network. Outputs are always tagged CLASSICAL_CV_HEURISTIC
+and is_ai_model=False.
+"""
+from __future__ import annotations
+
+import time
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .base import BaseDamageDetector, DamageRegion, DamageType, DetectionResult, DetectorKind
+
+
+class ClassicalDamageDetector(BaseDamageDetector):
+    """Multi-branch OpenCV heuristic detector for 5 photographic damage categories."""
+
+    name = "opencv_multi_branch_heuristic_v1"
+    detector_kind = DetectorKind.CLASSICAL_CV_HEURISTIC
+
+    def is_available(self) -> bool:
+        return True
+
+    def detect(
+        self,
+        image_bgr: np.ndarray,
+        alpha_channel: Optional[np.ndarray] = None,
+        sensitivity: float = 0.5,
+    ) -> DetectionResult:
+        t0 = time.perf_counter()
+        if image_bgr is None or image_bgr.ndim != 3:
+            raise ValueError("image_bgr must be a 3-channel (H, W, 3) BGR array")
+
+        sens = float(np.clip(sensitivity, 0.1, 1.0))
+        h, w = image_bgr.shape[:2]
+        total_px = max(1, h * w)
+        min_dim = min(h, w)
+
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+        grad_mag = self._compute_gradient_magnitude(gray)
+
+        # 1. Missing sections & holes (alpha gaps + clipped/flat regions with sharp borders)
+        missing_mask, hole_mask, alpha_used = self._detect_holes_and_missing(
+            image_bgr, gray, grad_mag, alpha_channel, sens
+        )
+
+        # Exclude already-identified missing/hole interiors from finer texture branches
+        occupied = cv2.bitwise_or(missing_mask, hole_mask)
+
+        # 2. Scratches (morphological top-hat/black-hat + linear geometry)
+        scratch_mask = self._detect_scratches(gray, occupied, sens, min_dim)
+        occupied = cv2.bitwise_or(occupied, scratch_mask)
+
+        # 3. Tears (jagged high-contrast fissures wider/more irregular than scratches)
+        tear_mask = self._detect_tears(gray, grad_mag, occupied, sens, min_dim)
+        occupied = cv2.bitwise_or(occupied, tear_mask)
+
+        # 4. Corruption artifacts (impulse/salt-and-pepper bursts, scanline dropouts, block glitches)
+        corruption_mask = self._detect_corruption_artifacts(image_bgr, gray, occupied, sens)
+
+        # Enforce disjoint pixel ownership by priority order
+        missing_mask = missing_mask.copy()
+        hole_mask = cv2.bitwise_and(hole_mask, cv2.bitwise_not(missing_mask))
+        used = cv2.bitwise_or(missing_mask, hole_mask)
+        tear_mask = cv2.bitwise_and(tear_mask, cv2.bitwise_not(used))
+        used = cv2.bitwise_or(used, tear_mask)
+        corruption_mask = cv2.bitwise_and(corruption_mask, cv2.bitwise_not(used))
+        used = cv2.bitwise_or(used, corruption_mask)
+        scratch_mask = cv2.bitwise_and(scratch_mask, cv2.bitwise_not(used))
+
+        type_masks: Dict[str, np.ndarray] = {
+            DamageType.SCRATCH.value: scratch_mask,
+            DamageType.TEAR.value: tear_mask,
+            DamageType.HOLE.value: hole_mask,
+            DamageType.MISSING_SECTION.value: missing_mask,
+            DamageType.CORRUPTION_ARTIFACT.value: corruption_mask,
+        }
+
+        combined_mask = np.zeros((h, w), dtype=np.uint8)
+        for m in type_masks.values():
+            combined_mask = cv2.bitwise_or(combined_mask, m)
+
+        regions = self._extract_regions(type_masks, total_px)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        return DetectionResult(
+            combined_mask=combined_mask,
+            type_masks=type_masks,
+            regions=regions,
+            detector_kind=DetectorKind.CLASSICAL_CV_HEURISTIC,
+            is_ai_model=False,
+            algorithm_summary=(
+                "OpenCV Classical Multi-Branch Pipeline: morphological top-hat/black-hat + Canny/Hough "
+                "(scratches), adaptive gradient fissure morphology (tears), intensity-clip & local-variance "
+                "boundary thresholding (holes/missing sections), median-residual & scanline anomaly filtering "
+                "(corruption artifacts)."
+            ),
+            heuristics_disclaimer=(
+                "Generated by deterministic OpenCV image-processing heuristics (thresholding, edge detection, "
+                "and morphology), NOT a trained deep learning model. Fine image textures or bright/dark scene "
+                "details may be flagged; review and refine using the interactive Fabric.js canvas."
+            ),
+            image_width=w,
+            image_height=h,
+            processing_ms=round(elapsed_ms, 2),
+            alpha_missing_detected=alpha_used,
+            extra_metadata={"sensitivity": sens},
+        )
+
+    @staticmethod
+    def _compute_gradient_magnitude(gray: np.ndarray) -> np.ndarray:
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        return cv2.magnitude(gx, gy)
+
+    def _detect_holes_and_missing(
+        self,
+        image_bgr: np.ndarray,
+        gray: np.ndarray,
+        grad_mag: np.ndarray,
+        alpha_channel: Optional[np.ndarray],
+        sens: float,
+    ) -> Tuple[np.ndarray, np.ndarray, bool]:
+        h, w = gray.shape
+        total_px = h * w
+        missing_mask = np.zeros((h, w), dtype=np.uint8)
+        hole_mask = np.zeros((h, w), dtype=np.uint8)
+        alpha_used = False
+
+        # Branch 1a: Explicit transparent missing regions from RGBA images
+        if alpha_channel is not None and alpha_channel.shape == (h, w):
+            alpha_gap = (alpha_channel < 245).astype(np.uint8) * 255
+            if np.any(alpha_gap):
+                alpha_used = True
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+                alpha_gap = cv2.morphologyEx(alpha_gap, cv2.MORPH_CLOSE, kernel)
+                missing_mask = cv2.bitwise_or(missing_mask, alpha_gap)
+
+        # Branch 1b: Local variance + extreme clipping (punched holes, torn-away white paper, black dropouts)
+        gray_f = gray.astype(np.float32)
+        mean = cv2.boxFilter(gray_f, -1, (9, 9))
+        sq_mean = cv2.boxFilter(gray_f * gray_f, -1, (9, 9))
+        local_std = np.sqrt(np.maximum(0.0, sq_mean - mean * mean))
+
+        # Clipped near-white or near-black patches (punched holes, torn paper, dead blocks).
+        # Do NOT filter by local_std before connected components because a 9x9 std window
+        # rises near edges and would erode the boundary away from the true perimeter gradient.
+        white_thresh = int(round(248 - sens * 10))  # 247..238
+        black_thresh = int(round(8 + sens * 10))     # 9..18
+        flat_std_thresh = 3.5 + sens * 3.5
+
+        clipped_white = (
+            (image_bgr[:, :, 0] >= white_thresh)
+            & (image_bgr[:, :, 1] >= white_thresh)
+            & (image_bgr[:, :, 2] >= white_thresh)
+        )
+        clipped_black = (
+            (image_bgr[:, :, 0] <= black_thresh)
+            & (image_bgr[:, :, 1] <= black_thresh)
+            & (image_bgr[:, :, 2] <= black_thresh)
+        )
+
+        # Keep clipped patches separate from general low-variance background gradients
+        clipped_cand = ((clipped_white | clipped_black).astype(np.uint8)) * 255
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        clipped_cand = cv2.morphologyEx(clipped_cand, cv2.MORPH_OPEN, k_open)
+        clipped_cand = cv2.morphologyEx(clipped_cand, cv2.MORPH_CLOSE, k_close)
+
+        # Also detect constant-color artificial cutout blocks (e.g. solid gray/magenta fill)
+        # only where the interior is strictly constant (std <= 0.25) AND bounded by sharp edges
+        strict_flat = (local_std <= 0.25).astype(np.uint8) * 255
+        strict_flat = cv2.morphologyEx(strict_flat, cv2.MORPH_OPEN, k_open)
+
+        min_hole_area = max(36, int(total_px * 0.00025))
+        missing_area_cutoff = max(600, int(total_px * 0.015))
+        edge_ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        interior_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+        def _classify_components(cand_mask: np.ndarray, require_full_edge: bool) -> None:
+            nonlocal missing_mask, hole_mask
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cand_mask, connectivity=8)
+            for label_id in range(1, num_labels):
+                area = int(stats[label_id, cv2.CC_STAT_AREA])
+                if area < min_hole_area or area > total_px * 0.85:
+                    continue
+
+                x, y, bw, bh, _ = stats[label_id]
+                if min(bw, bh) < 6:
+                    continue
+                comp = (labels == label_id).astype(np.uint8) * 255
+
+                # Verify interior flatness on eroded core (if large enough)
+                core = cv2.erode(comp, interior_kernel, iterations=1)
+                if np.any(core):
+                    if float(np.median(local_std[core > 0])) > flat_std_thresh:
+                        continue
+
+                # Measure boundary sharpness on a tight 2px perimeter ring
+                dilated = cv2.dilate(comp, edge_ring_kernel, iterations=1)
+                eroded = cv2.erode(comp, edge_ring_kernel, iterations=1)
+                border_ring = cv2.subtract(dilated, eroded) > 0
+                if not np.any(border_ring):
+                    continue
+                ring_grads = grad_mag[border_ring]
+                border_grad_p80 = float(np.percentile(ring_grads, 80))
+                sharp_edge_ratio = float(np.mean(ring_grads >= 24.0))
+
+                touches_border = (x <= 1) or (y <= 1) or (x + bw >= w - 1) or (y + bh >= h - 1)
+                min_grad = max(25.0, 52.0 - sens * 24.0)
+                if border_grad_p80 < min_grad:
+                    continue
+                if require_full_edge and sharp_edge_ratio < 0.65:
+                    continue
+
+                if area >= missing_area_cutoff or (touches_border and area >= min_hole_area * 4):
+                    missing_mask = cv2.bitwise_or(missing_mask, comp)
+                else:
+                    hole_mask = cv2.bitwise_or(hole_mask, comp)
+
+        _classify_components(clipped_cand, require_full_edge=False)
+        _classify_components(strict_flat, require_full_edge=True)
+
+        return missing_mask, hole_mask, alpha_used
+
+    def _detect_scratches(
+        self,
+        gray: np.ndarray,
+        occupied: np.ndarray,
+        sens: float,
+        min_dim: int,
+    ) -> np.ndarray:
+        h, w = gray.shape
+        scratch_mask = np.zeros((h, w), dtype=np.uint8)
+
+        # Morphological Top-Hat (bright scratches) and Black-Hat (dark scratches)
+        k_size = max(5, min(13, (min_dim // 45) | 1))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+        tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+        blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+        ridge_response = cv2.max(tophat, blackhat)
+
+        # Threshold ridge response using adaptive percentile + floor
+        nz = ridge_response[ridge_response > 0]
+        if nz.size == 0:
+            return scratch_mask
+        perc = max(84.0, 96.0 - sens * 11.0)
+        dyn_thresh = max(18.0, float(np.percentile(nz, perc)))
+        _, ridge_bin = cv2.threshold(ridge_response, dyn_thresh, 255, cv2.THRESH_BINARY)
+
+        # Also run Canny + HoughLinesP to catch long hairline scratches
+        edges = cv2.Canny(gray, int(85 - sens * 25), int(175 - sens * 30))
+        edges = cv2.bitwise_and(edges, cv2.bitwise_not(occupied))
+        lines = cv2.HoughLinesP(
+            edges,
+            rho=1,
+            theta=np.pi / 180.0,
+            threshold=max(22, int(min_dim * (0.14 - sens * 0.05))),
+            minLineLength=max(16, int(min_dim * 0.05)),
+            maxLineGap=4,
+        )
+        hough_mask = np.zeros((h, w), dtype=np.uint8)
+        if lines is not None:
+            for line in np.asarray(lines).reshape(-1, 4):
+                x1, y1, x2, y2 = map(int, line)
+                # Confirm line lies on a narrow ridge response rather than a broad object edge
+                line_probe = np.zeros((h, w), dtype=np.uint8)
+                cv2.line(line_probe, (x1, y1), (x2, y2), 255, 2)
+                ridge_overlap = float(np.mean(ridge_response[line_probe > 0]))
+                if ridge_overlap >= max(10.0, 22.0 - sens * 10.0):
+                    cv2.line(hough_mask, (x1, y1), (x2, y2), 255, max(2, int(min_dim * 0.006)))
+
+        combined = cv2.bitwise_or(ridge_bin, hough_mask)
+        combined = cv2.bitwise_and(combined, cv2.bitwise_not(occupied))
+
+        # Keep thin/elongated connected components; reject broad blobs
+        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(combined, connectivity=8)
+        min_len_px = max(14, int(min_dim * 0.04))
+
+        for label_id in range(1, num_labels):
+            area = int(stats[label_id, cv2.CC_STAT_AREA])
+            bw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+            bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+            if area < 12 or max(bw, bh) < min_len_px:
+                continue
+            comp = (labels == label_id).astype(np.uint8) * 255
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            cnt = max(contours, key=cv2.contourArea)
+            rect = cv2.minAreaRect(cnt)
+            rw, rh = rect[1]
+            long_side = max(rw, rh)
+            short_side = max(1.0, min(rw, rh))
+            aspect = long_side / short_side
+            # Scratches are thin (narrow minor axis) or high-aspect linear marks
+            if aspect >= 2.6 or short_side <= max(6.0, min_dim * 0.025):
+                scratch_mask = cv2.bitwise_or(scratch_mask, comp)
+
+        return scratch_mask
+
+    def _detect_tears(
+        self,
+        gray: np.ndarray,
+        grad_mag: np.ndarray,
+        occupied: np.ndarray,
+        sens: float,
+        min_dim: int,
+    ) -> np.ndarray:
+        h, w = gray.shape
+        tear_mask = np.zeros((h, w), dtype=np.uint8)
+
+        # Tears exhibit jagged, dual-walled high-gradient contours + paper fiber contrast
+        grad_thresh = max(45.0, 95.0 - sens * 40.0)
+        high_grad = ((grad_mag >= grad_thresh).astype(np.uint8)) * 255
+        high_grad = cv2.bitwise_and(high_grad, cv2.bitwise_not(occupied))
+
+        # Close across narrow fissure walls to solidify jagged tear ribbons
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        closed = cv2.morphologyEx(high_grad, cv2.MORPH_CLOSE, k_close)
+        closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        min_area = max(90, int((h * w) * 0.0005))
+        max_area = int((h * w) * 0.25)
+
+        for label_id in range(1, num_labels):
+            area = int(stats[label_id, cv2.CC_STAT_AREA])
+            bw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+            bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+            if area < min_area or area > max_area:
+                continue
+            if max(bw, bh) < max(24, int(min_dim * 0.08)):
+                continue
+
+            comp = (labels == label_id).astype(np.uint8) * 255
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            cnt = max(contours, key=cv2.contourArea)
+            c_area = max(1.0, cv2.contourArea(cnt))
+            perim = cv2.arcLength(cnt, True)
+            circularity = (4.0 * np.pi * c_area) / max(1.0, perim * perim)
+
+            # Check bright/dark fissure core inside the closed tear ribbon
+            roi_gray = gray[comp > 0]
+            contrast_span = float(np.percentile(roi_gray, 95) - np.percentile(roi_gray, 5)) if roi_gray.size else 0.0
+
+            # Tears have jagged boundaries (low circularity < 0.38) and strong internal contrast
+            if circularity < 0.38 and contrast_span >= max(45.0, 75.0 - sens * 25.0):
+                # Fill interior jagged holes inside the tear contour
+                cv2.drawContours(tear_mask, [cnt], -1, 255, thickness=cv2.FILLED)
+
+        tear_mask = cv2.bitwise_and(tear_mask, cv2.bitwise_not(occupied))
+        return tear_mask
+
+    def _detect_corruption_artifacts(
+        self,
+        image_bgr: np.ndarray,
+        gray: np.ndarray,
+        occupied: np.ndarray,
+        sens: float,
+    ) -> np.ndarray:
+        h, w = gray.shape
+        corruption_mask = np.zeros((h, w), dtype=np.uint8)
+
+        # 1. Impulse / salt-and-pepper noise bursts via median residual
+        median = cv2.medianBlur(gray, 5)
+        residual = cv2.absdiff(gray, median)
+        imp_thresh = int(round(62 - sens * 24))  # ~38..60
+        impulse = (residual >= imp_thresh).astype(np.uint8) * 255
+        impulse = cv2.bitwise_and(impulse, cv2.bitwise_not(occupied))
+
+        # Group dense impulse clusters while ignoring sparse isolated natural texture points
+        cluster_density = cv2.boxFilter(impulse.astype(np.float32) / 255.0, -1, (11, 11))
+        dense_clusters = (cluster_density >= max(0.14, 0.28 - sens * 0.12)).astype(np.uint8) * 255
+        dense_clusters = cv2.morphologyEx(
+            dense_clusters, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+        )
+        corruption_mask = cv2.bitwise_or(corruption_mask, dense_clusters)
+
+        # 2. Horizontal scanline corruption / color-band glitches
+        if h >= 16 and w >= 32:
+            row_std = np.std(gray.astype(np.float32), axis=1)
+            row_diff_prev = np.abs(np.diff(gray.astype(np.float32), axis=0, prepend=gray[:1].astype(np.float32)))
+            row_jump = np.mean(row_diff_prev, axis=1)
+            row_jump_fraction = np.mean(row_diff_prev > 18.0, axis=1)
+            med_std = float(np.median(row_std))
+            # Corrupted scanline bands span at least 72% of the row width with sharp row-to-row jump
+            band_rows = (
+                (row_jump_fraction >= 0.72)
+                & (row_jump > max(22.0, 38.0 - sens * 14.0))
+                & ((row_std < max(2.5, med_std * 0.15)) | (row_std > max(55.0, med_std * 2.5)))
+            )
+            if np.any(band_rows):
+                band_mask = np.zeros((h, w), dtype=np.uint8)
+                band_mask[band_rows, :] = 255
+                # Expand 1px vertically to capture full corrupted row band
+                band_mask = cv2.dilate(band_mask, np.ones((3, 1), dtype=np.uint8), iterations=1)
+                corruption_mask = cv2.bitwise_or(corruption_mask, band_mask)
+
+        # 3. Digital color-channel glitch blocks (extreme localized R/G/B desync with block edges)
+        b, g, r = cv2.split(image_bgr.astype(np.int16))
+        chroma_spread = np.maximum(np.abs(r - g), np.abs(g - b))
+        # High-frequency chroma speckles in clusters
+        chroma_med = cv2.medianBlur(chroma_spread.astype(np.uint8), 5).astype(np.int16)
+        chroma_spike = (np.abs(chroma_spread - chroma_med) >= int(55 - sens * 18)).astype(np.uint8) * 255
+        chroma_density = cv2.boxFilter(chroma_spike.astype(np.float32) / 255.0, -1, (9, 9))
+        chroma_clusters = (chroma_density >= max(0.18, 0.30 - sens * 0.10)).astype(np.uint8) * 255
+        corruption_mask = cv2.bitwise_or(corruption_mask, chroma_clusters)
+
+        corruption_mask = cv2.bitwise_and(corruption_mask, cv2.bitwise_not(occupied))
+        # Keep meaningful artifact regions
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(corruption_mask, connectivity=8)
+        cleaned = np.zeros((h, w), dtype=np.uint8)
+        min_area = max(32, int((h * w) * 0.0002))
+        for label_id in range(1, num_labels):
+            if int(stats[label_id, cv2.CC_STAT_AREA]) >= min_area:
+                cleaned[labels == label_id] = 255
+        return cleaned
+
+    def _extract_regions(self, type_masks: Dict[str, np.ndarray], total_px: int) -> List[DamageRegion]:
+        regions: List[DamageRegion] = []
+        descriptions = {
+            DamageType.SCRATCH: "Linear surface scratch detected via morphological top-hat/black-hat & Hough line filtering.",
+            DamageType.TEAR: "Jagged tear fissure detected via gradient magnitude & contour irregularity.",
+            DamageType.HOLE: "Localized puncture/hole detected via intensity clipping & sharp perimeter gradient.",
+            DamageType.MISSING_SECTION: "Large missing section or cutout detected via alpha/uniform-clip boundary thresholding.",
+            DamageType.CORRUPTION_ARTIFACT: "Digital/scan corruption detected via median-residual bursts or scanline anomalies.",
+        }
+        base_conf = {
+            DamageType.MISSING_SECTION: 0.82,
+            DamageType.HOLE: 0.78,
+            DamageType.TEAR: 0.71,
+            DamageType.CORRUPTION_ARTIFACT: 0.68,
+            DamageType.SCRATCH: 0.65,
+        }
+
+        idx = 1
+        for dtype in DamageType:
+            mask = type_masks.get(dtype.value)
+            if mask is None or not np.any(mask):
+                continue
+            num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            for label_id in range(1, num_labels):
+                x = int(stats[label_id, cv2.CC_STAT_LEFT])
+                y = int(stats[label_id, cv2.CC_STAT_TOP])
+                bw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+                bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+                area = int(stats[label_id, cv2.CC_STAT_AREA])
+                if area <= 0:
+                    continue
+                ratio = area / float(total_px)
+                conf = min(0.95, base_conf[dtype] + min(0.12, ratio * 2.0))
+                regions.append(
+                    DamageRegion(
+                        region_id=f"reg_{idx:03d}",
+                        damage_type=dtype,
+                        bbox=(x, y, bw, bh),
+                        area_px=area,
+                        area_ratio=ratio,
+                        confidence=conf,
+                        detector_kind=DetectorKind.CLASSICAL_CV_HEURISTIC,
+                        description=descriptions[dtype],
+                    )
+                )
+                idx += 1
+
+        regions.sort(key=lambda r: r.area_px, reverse=True)
+        return regions

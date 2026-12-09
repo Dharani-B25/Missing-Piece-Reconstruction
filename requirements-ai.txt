@@ -1,0 +1,7 @@
+# Optional: install only when enabling a compatible Stable Diffusion inpainting model.
+# PyTorch wheel and GPU/CUDA versions should match the target machine.
+torch>=2.2
+diffusers>=0.30
+transformers>=4.44
+accelerate>=0.34
+safetensors>=0.4
